@@ -309,7 +309,7 @@ kern_return_t litehook_hook_memory_default(void *target, void *source, size_t so
 	return KERN_SUCCESS;
 }
 
-kern_return_t (*litehook_hook_memory)(void *target, void *source, size_t sourceSize) = litehook_hook_memory_default;
+kern_return_t (*litehook_hook_memory)(void *target, void *source, size_t sourceSize) = litehook_hook_memory_image;
 
 kern_return_t litehook_hook_function(void *source, void *target)
 {
