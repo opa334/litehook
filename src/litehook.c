@@ -13,6 +13,7 @@
 #include <mach-o/getsect.h>
 #include <dlfcn.h>
 #include <libkern/OSCacheControl.h>
+#include <libkern/OSByteOrder.h>
 #include <mach-o/nlist.h>
 #include <mach-o/dyld_images.h>
 #include <sys/syslimits.h>
@@ -20,6 +21,10 @@
 #include <dyld_cache_format.h>
 #include <ptrauth.h>
 #include <sys/mman.h>
+#include <sys/unistd.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <mach-o/loader.h>
+#include <mach-o/CodeDirectory.h>
 
 #if __arm64__
 #define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
@@ -144,6 +149,149 @@ static void litehook_memcpy(void *target, void *source, size_t size)
 	for (size_t i = 0; i < size; i++) {
 		targetBytes[i] = sourceBytes[i];
 	}
+}
+
+char *(*litehook_get_jbroot)(void) = NULL;
+int (*litehook_trust_file_by_path)(const char *path) = NULL;
+
+kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sourceSize)
+{
+	if (!litehook_trust_file_by_path) return KERN_NOT_SUPPORTED;
+
+	vm_size_t pageSize = vm_page_size;
+	vm_address_t pageStart = truncpage((vm_address_t)target);
+	vm_size_t mapSize = round_page((vm_address_t)target - pageStart + sourceSize);
+
+	// Setting up the Mach-O header
+	size_t headerSize = sizeof(struct mach_header_64) + sizeof(struct segment_command_64) + sizeof(struct linkedit_data_command);
+	size_t codeOffset = round_page(headerSize);
+	size_t signatureOffset = codeOffset + mapSize;
+
+	const char identifier[] = "com.dopamine.litehook";
+	size_t codeSlots = signatureOffset / pageSize;
+	size_t codeDirectorySize = sizeof(CS_CodeDirectory) + sizeof(identifier) + (codeSlots * CC_SHA256_DIGEST_LENGTH);
+
+	size_t superBlobHeaderSize = sizeof(CS_SuperBlob) + sizeof(CS_BlobIndex);
+	size_t wrapperBlobSize = sizeof(CS_GenericBlob);
+	size_t signatureSize = ((superBlobHeaderSize + codeDirectorySize + wrapperBlobSize) + 15) & ~15;
+
+	size_t imageSize = signatureOffset + signatureSize;
+	uint8_t *image = calloc(1, imageSize);
+	if (!image) return KERN_RESOURCE_SHORTAGE;
+
+	struct mach_header_64 *header = (struct mach_header_64 *)image;
+	header->magic = MH_MAGIC_64;
+	header->cputype = CPU_TYPE_ARM64;
+#ifdef __arm64e__
+	header->cpusubtype = CPU_SUBTYPE_ARM64E | CPU_SUBTYPE_ARM64E_ABI_V2;
+#else
+	header->cpusubtype = CPU_SUBTYPE_ARM64_ALL;
+#endif
+	header->filetype = MH_DYLIB;
+	header->ncmds = 2;
+	header->sizeofcmds = headerSize - sizeof(struct mach_header_64);
+
+	struct segment_command_64 *textSegment = (struct segment_command_64 *)&header[1];
+	textSegment->cmd = LC_SEGMENT_64;
+	textSegment->cmdsize = sizeof(struct segment_command_64);
+	strcpy(textSegment->segname, "__TEXT");
+	textSegment->vmaddr = 0;
+	textSegment->vmsize = imageSize;
+	textSegment->fileoff = 0;
+	textSegment->filesize = imageSize;
+	textSegment->maxprot = VM_PROT_READ | VM_PROT_EXECUTE;
+	textSegment->initprot = VM_PROT_READ | VM_PROT_EXECUTE;
+	textSegment->nsects = 0;
+
+	struct linkedit_data_command *codeSignatureCommand = (struct linkedit_data_command *)&textSegment[1];
+	codeSignatureCommand->cmd = LC_CODE_SIGNATURE;
+	codeSignatureCommand->cmdsize = sizeof(struct linkedit_data_command);
+	codeSignatureCommand->dataoff = signatureOffset;
+	codeSignatureCommand->datasize = signatureSize;
+
+	// Copy patch
+	litehook_memcpy(image + codeOffset, (void *)pageStart, mapSize);
+	litehook_memcpy(image + codeOffset + ((vm_address_t)target - pageStart), source, sourceSize);
+
+	// Attach ad hoc signature
+	uint8_t *superBlob = image + signatureOffset;
+	uint32_t codeDirectoryOffset = superBlobHeaderSize;
+	uint32_t wrapperBlobOffset = codeDirectoryOffset + codeDirectorySize;
+
+	((CS_SuperBlob *)superBlob)->magic = OSSwapHostToBigInt32(CSMAGIC_EMBEDDED_SIGNATURE);
+	((CS_SuperBlob *)superBlob)->length = OSSwapHostToBigInt32(signatureSize);
+	((CS_SuperBlob *)superBlob)->count = OSSwapHostToBigInt32(2);
+	((CS_SuperBlob *)superBlob)->index[0].type = OSSwapHostToBigInt32(CSSLOT_CODEDIRECTORY);
+	((CS_SuperBlob *)superBlob)->index[0].offset = OSSwapHostToBigInt32(codeDirectoryOffset);
+	((CS_SuperBlob *)superBlob)->index[1].type = OSSwapHostToBigInt32(CSSLOT_SIGNATURESLOT);
+	((CS_SuperBlob *)superBlob)->index[1].offset = OSSwapHostToBigInt32(wrapperBlobOffset);
+
+	uint8_t pageSizeShift = 0;
+	for (vm_size_t p = pageSize; p > 1; p >>= 1) pageSizeShift++;
+
+	CS_CodeDirectory *codeDirectory = (CS_CodeDirectory *)(superBlob + codeDirectoryOffset);
+	codeDirectory->magic = OSSwapHostToBigInt32(CSMAGIC_CODE_DIRECTORY);
+	codeDirectory->length = OSSwapHostToBigInt32(codeDirectorySize);
+	codeDirectory->version = OSSwapHostToBigInt32(0x20300);
+	codeDirectory->flags = OSSwapHostToBigInt32(CS_ADHOC);
+	codeDirectory->hashOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory) + sizeof(identifier));
+	codeDirectory->identOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory));
+	codeDirectory->nSpecialSlots = OSSwapHostToBigInt32(0);
+	codeDirectory->nCodeSlots = OSSwapHostToBigInt32(codeSlots);
+	codeDirectory->codeLimit = OSSwapHostToBigInt32(signatureOffset);
+	codeDirectory->hashSize = CC_SHA256_DIGEST_LENGTH;
+	codeDirectory->hashType = CS_HASHTYPE_SHA256;
+	codeDirectory->pageSize = pageSizeShift;
+	codeDirectory->codeLimit64 = 0;
+	memcpy((uint8_t *)codeDirectory + sizeof(CS_CodeDirectory), identifier, sizeof(identifier));
+
+	uint8_t *hashes = (uint8_t *)codeDirectory + OSSwapBigToHostInt32(codeDirectory->hashOffset);
+	for (size_t i = 0; i < codeSlots; i++) {
+		CC_SHA256(image + (i * pageSize), pageSize, &hashes[i * CC_SHA256_DIGEST_LENGTH]);
+	}
+
+	CS_GenericBlob *wrapperBlob = (CS_GenericBlob *)(superBlob + wrapperBlobOffset);
+	wrapperBlob->magic = OSSwapHostToBigInt32(CSMAGIC_BLOBWRAPPER);
+	wrapperBlob->length = OSSwapHostToBigInt32(wrapperBlobSize);
+
+	// Write to temp directory
+	const char *jbroot = litehook_get_jbroot ? litehook_get_jbroot() : "";
+	char imagePath[PATH_MAX];
+	snprintf(imagePath, sizeof(imagePath), "%s/tmp/litehook.XXXXXX", jbroot);
+
+	int fd = mkstemp(imagePath);
+	if (fd < 0) {
+		free(image);
+		return KERN_FAILURE;
+	}
+
+	kern_return_t kr = KERN_SUCCESS;
+	if (pwrite(fd, image, imageSize, 0) != imageSize) {
+		kr = KERN_FAILURE;
+	}
+
+	free(image);
+
+	if (kr == KERN_SUCCESS) {
+		if (litehook_trust_file_by_path(imagePath) != 0) {
+			kr = KERN_FAILURE;
+		}
+	}
+
+	if (kr == KERN_SUCCESS) {
+		void *mapping = mmap((void *)pageStart, mapSize, PROT_READ | PROT_EXEC, MAP_FIXED | MAP_PRIVATE, fd, codeOffset);
+		if (mapping == MAP_FAILED) {
+			kr = KERN_FAILURE;
+		}
+	}
+
+	close(fd);
+	unlink(imagePath);
+
+	if (kr == KERN_SUCCESS) {
+		sys_icache_invalidate((void *)pageStart, mapSize);
+	}
+	return kr;
 }
 
 kern_return_t litehook_hook_memory_default(void *target, void *source, size_t sourceSize)
