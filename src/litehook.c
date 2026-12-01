@@ -2,6 +2,8 @@
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <string.h>
 #include <sys/fcntl.h>
@@ -9,6 +11,7 @@
 #include <mach/arm/kern_return.h>
 #include <mach/port.h>
 #include <mach/vm_prot.h>
+#include <mach/vm_param.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
 #include <dlfcn.h>
@@ -24,7 +27,10 @@
 #include <sys/unistd.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <mach-o/loader.h>
-#include <mach-o/CodeDirectory.h>
+#include <CodeDirectory.h>
+#include <CSBlob.h>
+#include <Host.h>
+#include <BufferedStream.h>
 
 #if __arm64__
 #define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
@@ -154,17 +160,114 @@ static void litehook_memcpy(void *target, void *source, size_t size)
 char *(*litehook_get_jbroot)(void) = NULL;
 int (*litehook_trust_file_by_path)(const char *path) = NULL;
 
-kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sourceSize)
+struct litehook_image_range {
+	vm_address_t target;
+	size_t size;
+	size_t fileOffset;
+};
+
+static kern_return_t litehook_image_ranges(void **target, size_t *sourceSize, int count,
+	struct litehook_image_range **rangesOut, size_t *rangeCountOut, size_t *mapSizeOut)
 {
+	*rangesOut = NULL;
+	*rangeCountOut = 0;
+	*mapSizeOut = 0;
+	if (count < 0 || (count > 0 && (!target || !sourceSize))) return KERN_INVALID_ARGUMENT;
+	if (count == 0) return KERN_SUCCESS;
+	struct litehook_image_range *ranges = calloc((size_t)count, sizeof(*ranges));
+	if (!ranges) return KERN_RESOURCE_SHORTAGE;
+
+	size_t rangeCount = 0;
+	for (int i = 0; i < count; i++) {
+		if (sourceSize[i] == 0) continue;
+		vm_address_t start = (vm_address_t)target[i];
+		if (!target[i] || sourceSize[i] > UINTPTR_MAX - start ||
+			start + sourceSize[i] > UINTPTR_MAX - (vm_page_size - 1)) {
+			free(ranges);
+			return KERN_INVALID_ARGUMENT;
+		}
+		vm_address_t pageStart = trunc_page(start);
+		vm_address_t pageEnd = round_page(start + sourceSize[i]);
+		size_t j = rangeCount++;
+		while (j > 0 && ranges[j - 1].target > pageStart) {
+			ranges[j] = ranges[j - 1];
+			j--;
+		}
+		ranges[j] = (struct litehook_image_range){ .target = pageStart, .size = pageEnd - pageStart };
+	}
+
+	size_t mergedCount = 0;
+	for (size_t i = 0; i < rangeCount; i++) {
+		if (mergedCount > 0) {
+			struct litehook_image_range *previous = &ranges[mergedCount - 1];
+			vm_address_t previousEnd = previous->target + previous->size;
+			if (ranges[i].target <= previousEnd) {
+				vm_address_t end = ranges[i].target + ranges[i].size;
+				if (end > previousEnd) previous->size = end - previous->target;
+				continue;
+			}
+		}
+		ranges[mergedCount++] = ranges[i];
+	}
+	for (size_t i = 0; i < mergedCount; i++) {
+		if (ranges[i].size > SIZE_MAX - *mapSizeOut) {
+			free(ranges);
+			return KERN_INVALID_ARGUMENT;
+		}
+		ranges[i].fileOffset = *mapSizeOut;
+		*mapSizeOut += ranges[i].size;
+	}
+	*rangesOut = ranges;
+	*rangeCountOut = mergedCount;
+	return KERN_SUCCESS;
+}
+
+static void litehook_image_copy_patches(uint8_t *image, struct litehook_image_range *ranges,
+	size_t rangeCount, void **target, void **source, size_t *sourceSize, int count)
+{
+	for (size_t i = 0; i < rangeCount; i++) {
+		litehook_memcpy(image + ranges[i].fileOffset, (void *)ranges[i].target, ranges[i].size);
+	}
+	for (int i = 0; i < count; i++) {
+		if (sourceSize[i] == 0) continue;
+		for (size_t j = 0; j < rangeCount; j++) {
+			vm_address_t address = (vm_address_t)target[i];
+			if (address >= ranges[j].target && address - ranges[j].target < ranges[j].size) {
+				litehook_memcpy(image + ranges[j].fileOffset + (address - ranges[j].target), source[i], sourceSize[i]);
+				break;
+			}
+		}
+	}
+}
+
+kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *sourceSize, int count)
+{
+	if (count < 0 || (count > 0 && (!target || !source || !sourceSize))) return KERN_INVALID_ARGUMENT;
+	if (count == 0) return KERN_SUCCESS;
 	if (!litehook_trust_file_by_path) return KERN_NOT_SUPPORTED;
+	for (int i = 0; i < count; i++) {
+		if (sourceSize[i] > 0 && !source[i]) return KERN_INVALID_ARGUMENT;
+	}
 
 	vm_size_t pageSize = vm_page_size;
-	vm_address_t pageStart = truncpage((vm_address_t)target);
-	vm_size_t mapSize = round_page((vm_address_t)target - pageStart + sourceSize);
+	struct litehook_image_range *ranges = NULL;
+	size_t rangeCount = 0, mapSize = 0;
+	kern_return_t kr = litehook_image_ranges(target, sourceSize, count, &ranges, &rangeCount, &mapSize);
+	if (kr != KERN_SUCCESS) return kr;
+	if (rangeCount == 0) {
+		free(ranges);
+		return KERN_SUCCESS;
+	}
 
 	// Setting up the Mach-O header
-	size_t headerSize = sizeof(struct mach_header_64) + sizeof(struct segment_command_64) + sizeof(struct linkedit_data_command);
+	size_t headerSize = sizeof(struct mach_header_64) + 2 * sizeof(struct segment_command_64) + sizeof(struct linkedit_data_command);
 	size_t codeOffset = round_page(headerSize);
+	// CodeDirectory offsets and lengths are 32-bit.
+	if (mapSize > UINT32_MAX - codeOffset) {
+		free(ranges);
+		return KERN_INVALID_ARGUMENT;
+	}
+	for (size_t i = 0; i < rangeCount; i++) ranges[i].fileOffset += codeOffset;
 	size_t signatureOffset = codeOffset + mapSize;
 
 	const char identifier[] = "com.dopamine.litehook";
@@ -172,12 +275,14 @@ kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sour
 	size_t codeDirectorySize = sizeof(CS_CodeDirectory) + sizeof(identifier) + (codeSlots * CC_SHA256_DIGEST_LENGTH);
 
 	size_t superBlobHeaderSize = sizeof(CS_SuperBlob) + sizeof(CS_BlobIndex);
-	size_t wrapperBlobSize = sizeof(CS_GenericBlob);
-	size_t signatureSize = ((superBlobHeaderSize + codeDirectorySize + wrapperBlobSize) + 15) & ~15;
+	size_t signatureSize = ((superBlobHeaderSize + codeDirectorySize) + 15) & ~15;
 
 	size_t imageSize = signatureOffset + signatureSize;
 	uint8_t *image = calloc(1, imageSize);
-	if (!image) return KERN_RESOURCE_SHORTAGE;
+	if (!image) {
+		free(ranges);
+		return KERN_RESOURCE_SHORTAGE;
+	}
 
 	struct mach_header_64 *header = (struct mach_header_64 *)image;
 	header->magic = MH_MAGIC_64;
@@ -188,7 +293,7 @@ kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sour
 	header->cpusubtype = CPU_SUBTYPE_ARM64_ALL;
 #endif
 	header->filetype = MH_DYLIB;
-	header->ncmds = 2;
+	header->ncmds = 3;
 	header->sizeofcmds = headerSize - sizeof(struct mach_header_64);
 
 	struct segment_command_64 *textSegment = (struct segment_command_64 *)&header[1];
@@ -196,63 +301,83 @@ kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sour
 	textSegment->cmdsize = sizeof(struct segment_command_64);
 	strcpy(textSegment->segname, "__TEXT");
 	textSegment->vmaddr = 0;
-	textSegment->vmsize = imageSize;
+	textSegment->vmsize = signatureOffset;
 	textSegment->fileoff = 0;
-	textSegment->filesize = imageSize;
+	textSegment->filesize = signatureOffset;
 	textSegment->maxprot = VM_PROT_READ | VM_PROT_EXECUTE;
 	textSegment->initprot = VM_PROT_READ | VM_PROT_EXECUTE;
 	textSegment->nsects = 0;
 
-	struct linkedit_data_command *codeSignatureCommand = (struct linkedit_data_command *)&textSegment[1];
+	struct segment_command_64 *linkeditSegment = &textSegment[1];
+	linkeditSegment->cmd = LC_SEGMENT_64;
+	linkeditSegment->cmdsize = sizeof(*linkeditSegment);
+	strcpy(linkeditSegment->segname, "__LINKEDIT");
+	linkeditSegment->vmaddr = signatureOffset;
+	linkeditSegment->vmsize = round_page(signatureSize);
+	linkeditSegment->fileoff = signatureOffset;
+	linkeditSegment->filesize = signatureSize;
+	linkeditSegment->maxprot = VM_PROT_READ;
+	linkeditSegment->initprot = VM_PROT_READ;
+
+	struct linkedit_data_command *codeSignatureCommand = (struct linkedit_data_command *)&linkeditSegment[1];
 	codeSignatureCommand->cmd = LC_CODE_SIGNATURE;
 	codeSignatureCommand->cmdsize = sizeof(struct linkedit_data_command);
 	codeSignatureCommand->dataoff = signatureOffset;
 	codeSignatureCommand->datasize = signatureSize;
 
-	// Copy patch
-	litehook_memcpy(image + codeOffset, (void *)pageStart, mapSize);
-	litehook_memcpy(image + codeOffset + ((vm_address_t)target - pageStart), source, sourceSize);
+	litehook_image_copy_patches(image, ranges, rangeCount, target, source, sourceSize, count);
 
 	// Attach ad hoc signature
 	uint8_t *superBlob = image + signatureOffset;
 	uint32_t codeDirectoryOffset = superBlobHeaderSize;
-	uint32_t wrapperBlobOffset = codeDirectoryOffset + codeDirectorySize;
-
-	((CS_SuperBlob *)superBlob)->magic = OSSwapHostToBigInt32(CSMAGIC_EMBEDDED_SIGNATURE);
-	((CS_SuperBlob *)superBlob)->length = OSSwapHostToBigInt32(signatureSize);
-	((CS_SuperBlob *)superBlob)->count = OSSwapHostToBigInt32(2);
-	((CS_SuperBlob *)superBlob)->index[0].type = OSSwapHostToBigInt32(CSSLOT_CODEDIRECTORY);
-	((CS_SuperBlob *)superBlob)->index[0].offset = OSSwapHostToBigInt32(codeDirectoryOffset);
-	((CS_SuperBlob *)superBlob)->index[1].type = OSSwapHostToBigInt32(CSSLOT_SIGNATURESLOT);
-	((CS_SuperBlob *)superBlob)->index[1].offset = OSSwapHostToBigInt32(wrapperBlobOffset);
 
 	uint8_t pageSizeShift = 0;
 	for (vm_size_t p = pageSize; p > 1; p >>= 1) pageSizeShift++;
 
 	CS_CodeDirectory *codeDirectory = (CS_CodeDirectory *)(superBlob + codeDirectoryOffset);
-	codeDirectory->magic = OSSwapHostToBigInt32(CSMAGIC_CODE_DIRECTORY);
+	codeDirectory->magic = OSSwapHostToBigInt32(CSMAGIC_CODEDIRECTORY);
 	codeDirectory->length = OSSwapHostToBigInt32(codeDirectorySize);
-	codeDirectory->version = OSSwapHostToBigInt32(0x20300);
-	codeDirectory->flags = OSSwapHostToBigInt32(CS_ADHOC);
+	codeDirectory->version = OSSwapHostToBigInt32(0x20200);
 	codeDirectory->hashOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory) + sizeof(identifier));
 	codeDirectory->identOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory));
 	codeDirectory->nSpecialSlots = OSSwapHostToBigInt32(0);
 	codeDirectory->nCodeSlots = OSSwapHostToBigInt32(codeSlots);
 	codeDirectory->codeLimit = OSSwapHostToBigInt32(signatureOffset);
 	codeDirectory->hashSize = CC_SHA256_DIGEST_LENGTH;
-	codeDirectory->hashType = CS_HASHTYPE_SHA256;
+	codeDirectory->hashType = CS_HASHTYPE_SHA256_256;
 	codeDirectory->pageSize = pageSizeShift;
-	codeDirectory->codeLimit64 = 0;
 	memcpy((uint8_t *)codeDirectory + sizeof(CS_CodeDirectory), identifier, sizeof(identifier));
 
-	uint8_t *hashes = (uint8_t *)codeDirectory + OSSwapBigToHostInt32(codeDirectory->hashOffset);
-	for (size_t i = 0; i < codeSlots; i++) {
-		CC_SHA256(image + (i * pageSize), pageSize, &hashes[i * CC_SHA256_DIGEST_LENGTH]);
+	CS_DecodedBlob *codeDirBlob = csd_blob_init(CSSLOT_CODEDIRECTORY, (CS_GenericBlob *)codeDirectory);
+	CS_DecodedSuperBlob *decodedSignature = csd_superblob_init();
+	MemoryStream *imageStream = buffered_stream_init_from_buffer(image, signatureOffset, 0);
+	if (!codeDirBlob || !decodedSignature || !imageStream) {
+		if (codeDirBlob) csd_blob_free(codeDirBlob);
+		if (decodedSignature) csd_superblob_free(decodedSignature);
+		if (imageStream) memory_stream_free(imageStream);
+		free(image);
+		free(ranges);
+		return KERN_RESOURCE_SHORTAGE;
 	}
-
-	CS_GenericBlob *wrapperBlob = (CS_GenericBlob *)(superBlob + wrapperBlobOffset);
-	wrapperBlob->magic = OSSwapHostToBigInt32(CSMAGIC_BLOBWRAPPER);
-	wrapperBlob->length = OSSwapHostToBigInt32(wrapperBlobSize);
+	csd_code_directory_set_flags(codeDirBlob, 0x00000002);
+	MachO *macho = macho_init(imageStream, (struct fat_arch_64){0});
+	decodedSignature->magic = CSMAGIC_EMBEDDED_SIGNATURE;
+	csd_superblob_append_blob(decodedSignature, codeDirBlob);
+	CS_SuperBlob *encodedSignature = NULL;
+	if (macho && csd_code_directory_update_code_slots(codeDirBlob, macho) == 0) {
+		encodedSignature = csd_superblob_encode(decodedSignature);
+	}
+	if (macho) macho_free(macho);
+	csd_superblob_free(decodedSignature);
+	if (!encodedSignature || OSSwapBigToHostInt32(encodedSignature->length) > signatureSize) {
+		free(encodedSignature);
+		free(image);
+		free(ranges);
+		return KERN_FAILURE;
+	}
+	memset(superBlob, 0, signatureSize);
+	memcpy(superBlob, encodedSignature, OSSwapBigToHostInt32(encodedSignature->length));
+	free(encodedSignature);
 
 	// Write to temp directory
 	const char *jbroot = litehook_get_jbroot ? litehook_get_jbroot() : "";
@@ -262,11 +387,20 @@ kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sour
 	int fd = mkstemp(imagePath);
 	if (fd < 0) {
 		free(image);
+		free(ranges);
+		return KERN_FAILURE;
+	}
+	if (fchmod(fd, 0755) == -1) {
+		free(image);
+		free(ranges);
+		close(fd);
+		unlink(imagePath);
 		return KERN_FAILURE;
 	}
 
-	kern_return_t kr = KERN_SUCCESS;
-	if (pwrite(fd, image, imageSize, 0) != imageSize) {
+	kr = KERN_SUCCESS;
+	ssize_t bytesWritten = pwrite(fd, image, imageSize, 0);
+	if (bytesWritten != (ssize_t)imageSize) {
 		kr = KERN_FAILURE;
 	}
 
@@ -279,52 +413,65 @@ kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sour
 	}
 
 	if (kr == KERN_SUCCESS) {
-		void *mapping = mmap((void *)pageStart, mapSize, PROT_READ | PROT_EXEC, MAP_FIXED | MAP_PRIVATE, fd, codeOffset);
-		if (mapping == MAP_FAILED) {
-			kr = KERN_FAILURE;
+		for (size_t i = 0; i < rangeCount; i++) {
+			void *mapping = mmap((void *)ranges[i].target, ranges[i].size, PROT_READ | PROT_EXEC,
+				MAP_FIXED | MAP_PRIVATE, fd, ranges[i].fileOffset);
+			if (mapping == MAP_FAILED) {
+				kr = KERN_FAILURE;
+				break;
+			}
+			// Invalidate each successful mapping even if a later mapping fails.
+			sys_icache_invalidate((void *)ranges[i].target, ranges[i].size);
 		}
 	}
 
 	close(fd);
 	unlink(imagePath);
-
-	if (kr == KERN_SUCCESS) {
-		sys_icache_invalidate((void *)pageStart, mapSize);
-	}
+	free(ranges);
 	return kr;
 }
 
-kern_return_t litehook_hook_memory_default(void *target, void *source, size_t sourceSize)
+kern_return_t litehook_hook_memory_default(void **target, void **source, size_t *sourceSize, int count)
 {
-	kern_return_t kr = litehook_unprotect((vm_address_t)target, sourceSize);
-	if (kr != KERN_SUCCESS) return kr;
+	for (int i = 0; i < count; i++) {
+		kern_return_t kr = litehook_unprotect((vm_address_t)target[i], sourceSize[i]);
+		if (kr != KERN_SUCCESS) return kr;
 
-	litehook_memcpy(target, source, sourceSize);
+		litehook_memcpy(target[i], source[i], sourceSize[i]);
 
-	kr = litehook_protect((vm_address_t)target, sourceSize);
-	if (kr != KERN_SUCCESS) return kr;
+		kr = litehook_protect((vm_address_t)target[i], sourceSize[i]);
+		if (kr != KERN_SUCCESS) return kr;
 
-	sys_icache_invalidate(target, sourceSize);
-
+		sys_icache_invalidate(target[i], sourceSize[i]);
+	}
 	return KERN_SUCCESS;
 }
 
-kern_return_t (*litehook_hook_memory)(void *target, void *source, size_t sourceSize) = litehook_hook_memory_image;
+kern_return_t (*litehook_hook_memory)(void **target, void **source, size_t *sourceSize, int count) = litehook_hook_memory_image;
 
-kern_return_t litehook_hook_function(void *source, void *target)
+kern_return_t litehook_hook_function(void **source, void **target, int count)
 {
-	void *sourceUnsigned = ptrauth_strip(source, ptrauth_key_function_pointer);
-	void *targetUnsigned = ptrauth_strip(target, ptrauth_key_function_pointer);
+	if (count < 0) return KERN_INVALID_ARGUMENT;
+	if (count == 0) return KERN_SUCCESS;
 
-	uint32_t hookBytes[] = {
-		_lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >>  0,  0),
-		_lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 16, 16),
-		_lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 32, 32),
-		_lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 48, 48),
-		_lth_arm64_gen_br(16),
-	};
+	void *sourceUnsigned[count];
+	uint32_t hookBytes[count][5];
+	void *hookSources[count];
+	size_t hookSizes[count];
+	for (int i = 0; i < count; i++) {
+		sourceUnsigned[i] = ptrauth_strip(source[i], ptrauth_key_function_pointer);
+		void *targetUnsigned = ptrauth_strip(target[i], ptrauth_key_function_pointer);
 
-	return litehook_hook_memory(sourceUnsigned, hookBytes, sizeof(hookBytes));
+		hookBytes[i][0] = _lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >>  0,  0);
+		hookBytes[i][1] = _lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 16, 16);
+		hookBytes[i][2] = _lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 32, 32);
+		hookBytes[i][3] = _lth_arm64_gen_movk(16, (uint64_t)targetUnsigned >> 48, 48);
+		hookBytes[i][4] = _lth_arm64_gen_br(16);
+		hookSources[i] = hookBytes[i];
+		hookSizes[i] = sizeof(hookBytes[i]);
+	}
+
+	return litehook_hook_memory(sourceUnsigned, hookSources, hookSizes, count);
 }
 
 const char *litehook_locate_dsc(void)

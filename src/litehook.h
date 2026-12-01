@@ -17,19 +17,19 @@ typedef struct nlist nlist_u;
 #define LC_SEGMENT_U LC_SEGMENT
 #endif
 
-extern kern_return_t (*litehook_hook_memory)(void *target, void *source, size_t sourceSize);
+extern kern_return_t (*litehook_hook_memory)(void **target, void **source, size_t *sourceSize, int count);
 
 // Has to be set by any litehook user, before the first hook is applied
 extern char *(*litehook_get_jbroot)(void);
 extern int (*litehook_trust_file_by_path)(const char *path);
 
-kern_return_t litehook_hook_memory_image(void *target, void *source, size_t sourceSize);
+kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *sourceSize, int count);
 
 const char *litehook_locate_dsc(void);
 
 void *litehook_find_symbol(const mach_header_u *header, const char *symbolName);
 void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName);
-kern_return_t litehook_hook_function(void *source, void *target);
+kern_return_t litehook_hook_function(void **source, void **target, int count);
 
 #define LITEHOOK_REBIND_GLOBAL NULL
 void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const mach_header_u *header));
