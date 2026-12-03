@@ -25,12 +25,12 @@
 #include <ptrauth.h>
 #include <sys/mman.h>
 #include <sys/unistd.h>
-#include <CommonCrypto/CommonDigest.h>
 #include <mach-o/loader.h>
-#include <CodeDirectory.h>
-#include <CSBlob.h>
-#include <Host.h>
-#include <BufferedStream.h>
+#include <CoreFoundation/CoreFoundation.h>
+
+#ifndef CPU_SUBTYPE_ARM64E_ABI_V2
+#define CPU_SUBTYPE_ARM64E_ABI_V2 0x80000000
+#endif
 
 #if __arm64__
 #define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
@@ -240,6 +240,55 @@ static void litehook_image_copy_patches(uint8_t *image, struct litehook_image_ra
 	}
 }
 
+static kern_return_t litehook_sign_image(const char *path)
+{
+	void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY | RTLD_LOCAL);
+	if (!security) return KERN_NOT_SUPPORTED;
+	int32_t (*createCode)(CFURLRef, uint32_t, CFTypeRef *) = dlsym(security, "SecStaticCodeCreateWithPath");
+	int32_t (*createSigner)(CFDictionaryRef, uint32_t, CFTypeRef *) = dlsym(security, "SecCodeSignerCreate");
+	int32_t (*addSignature)(CFTypeRef, CFTypeRef, uint32_t) = dlsym(security, "SecCodeSignerAddSignature");
+	const CFStringRef *identityKey = dlsym(security, "kSecCodeSignerIdentity");
+	const CFStringRef *identifierKey = dlsym(security, "kSecCodeSignerIdentifier");
+	const CFStringRef *pageSizeKey = dlsym(security, "kSecCodeSignerPageSize");
+	const CFStringRef *digestKey = dlsym(security, "kSecCodeSignerDigestAlgorithm");
+	const CFStringRef *timestampKey = dlsym(security, "kSecCodeSignerRequireTimestamp");
+	if (!createCode || !createSigner || !addSignature || !identityKey || !identifierKey ||
+		!pageSizeKey || !digestKey || !timestampKey) {
+		dlclose(security);
+		return KERN_NOT_SUPPORTED;
+	}
+
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, (const UInt8 *)path, strlen(path), false);
+	int64_t pageSize = vm_page_size;
+	int32_t digest = 2;
+	CFNumberRef pageSizeNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &pageSize);
+	CFNumberRef digestNumber = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &digest);
+	CFDictionaryRef parameters = NULL;
+	CFTypeRef code = NULL, signer = NULL;
+	kern_return_t kr = KERN_RESOURCE_SHORTAGE;
+	if (!url || !pageSizeNumber || !digestNumber) goto out;
+	const void *keys[] = { *identityKey, *identifierKey, *pageSizeKey, *digestKey, *timestampKey };
+	const void *values[] = { kCFNull, CFSTR("com.dopamine.litehook"), pageSizeNumber, digestNumber, kCFBooleanFalse };
+	parameters = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 5,
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (!parameters) goto out;
+
+	kr = KERN_FAILURE;
+	if (createCode(url, 0, &code) != 0) goto out;
+	if (createSigner(parameters, 0, &signer) != 0) goto out;
+	if (addSignature(signer, code, 0) != 0) goto out;
+	kr = KERN_SUCCESS;
+out:
+	if (signer) CFRelease(signer);
+	if (code) CFRelease(code);
+	if (parameters) CFRelease(parameters);
+	if (digestNumber) CFRelease(digestNumber);
+	if (pageSizeNumber) CFRelease(pageSizeNumber);
+	if (url) CFRelease(url);
+	dlclose(security);
+	return kr;
+}
+
 kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *sourceSize, int count)
 {
 	if (count < 0 || (count > 0 && (!target || !source || !sourceSize))) return KERN_INVALID_ARGUMENT;
@@ -249,7 +298,6 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 		if (sourceSize[i] > 0 && !source[i]) return KERN_INVALID_ARGUMENT;
 	}
 
-	vm_size_t pageSize = vm_page_size;
 	struct litehook_image_range *ranges = NULL;
 	size_t rangeCount = 0, mapSize = 0;
 	kern_return_t kr = litehook_image_ranges(target, sourceSize, count, &ranges, &rangeCount, &mapSize);
@@ -260,7 +308,7 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 	}
 
 	// Setting up the Mach-O header
-	size_t headerSize = sizeof(struct mach_header_64) + 2 * sizeof(struct segment_command_64) + sizeof(struct linkedit_data_command);
+	size_t headerSize = sizeof(struct mach_header_64) + 2 * sizeof(struct segment_command_64);
 	size_t codeOffset = round_page(headerSize);
 	// CodeDirectory offsets and lengths are 32-bit.
 	if (mapSize > UINT32_MAX - codeOffset) {
@@ -268,16 +316,7 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 		return KERN_INVALID_ARGUMENT;
 	}
 	for (size_t i = 0; i < rangeCount; i++) ranges[i].fileOffset += codeOffset;
-	size_t signatureOffset = codeOffset + mapSize;
-
-	const char identifier[] = "com.dopamine.litehook";
-	size_t codeSlots = signatureOffset / pageSize;
-	size_t codeDirectorySize = sizeof(CS_CodeDirectory) + sizeof(identifier) + (codeSlots * CC_SHA256_DIGEST_LENGTH);
-
-	size_t superBlobHeaderSize = sizeof(CS_SuperBlob) + sizeof(CS_BlobIndex);
-	size_t signatureSize = ((superBlobHeaderSize + codeDirectorySize) + 15) & ~15;
-
-	size_t imageSize = signatureOffset + signatureSize;
+	size_t imageSize = codeOffset + mapSize;
 	uint8_t *image = calloc(1, imageSize);
 	if (!image) {
 		free(ranges);
@@ -293,7 +332,7 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 	header->cpusubtype = CPU_SUBTYPE_ARM64_ALL;
 #endif
 	header->filetype = MH_DYLIB;
-	header->ncmds = 3;
+	header->ncmds = 2;
 	header->sizeofcmds = headerSize - sizeof(struct mach_header_64);
 
 	struct segment_command_64 *textSegment = (struct segment_command_64 *)&header[1];
@@ -301,9 +340,9 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 	textSegment->cmdsize = sizeof(struct segment_command_64);
 	strcpy(textSegment->segname, "__TEXT");
 	textSegment->vmaddr = 0;
-	textSegment->vmsize = signatureOffset;
+	textSegment->vmsize = imageSize;
 	textSegment->fileoff = 0;
-	textSegment->filesize = signatureOffset;
+	textSegment->filesize = imageSize;
 	textSegment->maxprot = VM_PROT_READ | VM_PROT_EXECUTE;
 	textSegment->initprot = VM_PROT_READ | VM_PROT_EXECUTE;
 	textSegment->nsects = 0;
@@ -312,72 +351,15 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 	linkeditSegment->cmd = LC_SEGMENT_64;
 	linkeditSegment->cmdsize = sizeof(*linkeditSegment);
 	strcpy(linkeditSegment->segname, "__LINKEDIT");
-	linkeditSegment->vmaddr = signatureOffset;
-	linkeditSegment->vmsize = round_page(signatureSize);
-	linkeditSegment->fileoff = signatureOffset;
-	linkeditSegment->filesize = signatureSize;
+	linkeditSegment->vmaddr = imageSize;
+	linkeditSegment->vmsize = 0;
+	linkeditSegment->fileoff = imageSize;
+	linkeditSegment->filesize = 0;
 	linkeditSegment->maxprot = VM_PROT_READ;
 	linkeditSegment->initprot = VM_PROT_READ;
 
-	struct linkedit_data_command *codeSignatureCommand = (struct linkedit_data_command *)&linkeditSegment[1];
-	codeSignatureCommand->cmd = LC_CODE_SIGNATURE;
-	codeSignatureCommand->cmdsize = sizeof(struct linkedit_data_command);
-	codeSignatureCommand->dataoff = signatureOffset;
-	codeSignatureCommand->datasize = signatureSize;
-
+	
 	litehook_image_copy_patches(image, ranges, rangeCount, target, source, sourceSize, count);
-
-	// Attach ad hoc signature
-	uint8_t *superBlob = image + signatureOffset;
-	uint32_t codeDirectoryOffset = superBlobHeaderSize;
-
-	uint8_t pageSizeShift = 0;
-	for (vm_size_t p = pageSize; p > 1; p >>= 1) pageSizeShift++;
-
-	CS_CodeDirectory *codeDirectory = (CS_CodeDirectory *)(superBlob + codeDirectoryOffset);
-	codeDirectory->magic = OSSwapHostToBigInt32(CSMAGIC_CODEDIRECTORY);
-	codeDirectory->length = OSSwapHostToBigInt32(codeDirectorySize);
-	codeDirectory->version = OSSwapHostToBigInt32(0x20200);
-	codeDirectory->hashOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory) + sizeof(identifier));
-	codeDirectory->identOffset = OSSwapHostToBigInt32(sizeof(CS_CodeDirectory));
-	codeDirectory->nSpecialSlots = OSSwapHostToBigInt32(0);
-	codeDirectory->nCodeSlots = OSSwapHostToBigInt32(codeSlots);
-	codeDirectory->codeLimit = OSSwapHostToBigInt32(signatureOffset);
-	codeDirectory->hashSize = CC_SHA256_DIGEST_LENGTH;
-	codeDirectory->hashType = CS_HASHTYPE_SHA256_256;
-	codeDirectory->pageSize = pageSizeShift;
-	memcpy((uint8_t *)codeDirectory + sizeof(CS_CodeDirectory), identifier, sizeof(identifier));
-
-	CS_DecodedBlob *codeDirBlob = csd_blob_init(CSSLOT_CODEDIRECTORY, (CS_GenericBlob *)codeDirectory);
-	CS_DecodedSuperBlob *decodedSignature = csd_superblob_init();
-	MemoryStream *imageStream = buffered_stream_init_from_buffer(image, signatureOffset, 0);
-	if (!codeDirBlob || !decodedSignature || !imageStream) {
-		if (codeDirBlob) csd_blob_free(codeDirBlob);
-		if (decodedSignature) csd_superblob_free(decodedSignature);
-		if (imageStream) memory_stream_free(imageStream);
-		free(image);
-		free(ranges);
-		return KERN_RESOURCE_SHORTAGE;
-	}
-	csd_code_directory_set_flags(codeDirBlob, 0x00000002);
-	MachO *macho = macho_init(imageStream, (struct fat_arch_64){0});
-	decodedSignature->magic = CSMAGIC_EMBEDDED_SIGNATURE;
-	csd_superblob_append_blob(decodedSignature, codeDirBlob);
-	CS_SuperBlob *encodedSignature = NULL;
-	if (macho && csd_code_directory_update_code_slots(codeDirBlob, macho) == 0) {
-		encodedSignature = csd_superblob_encode(decodedSignature);
-	}
-	if (macho) macho_free(macho);
-	csd_superblob_free(decodedSignature);
-	if (!encodedSignature || OSSwapBigToHostInt32(encodedSignature->length) > signatureSize) {
-		free(encodedSignature);
-		free(image);
-		free(ranges);
-		return KERN_FAILURE;
-	}
-	memset(superBlob, 0, signatureSize);
-	memcpy(superBlob, encodedSignature, OSSwapBigToHostInt32(encodedSignature->length));
-	free(encodedSignature);
 
 	// Write to temp directory
 	const char *jbroot = litehook_get_jbroot ? litehook_get_jbroot() : "";
@@ -405,6 +387,14 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 	}
 
 	free(image);
+	close(fd);
+	fd = -1;
+
+	if (kr == KERN_SUCCESS) kr = litehook_sign_image(imagePath);
+	if (kr == KERN_SUCCESS) {
+		fd = open(imagePath, O_RDONLY);
+		if (fd < 0) kr = KERN_FAILURE;
+	}
 
 	if (kr == KERN_SUCCESS) {
 		if (litehook_trust_file_by_path(imagePath) != 0) {
@@ -425,7 +415,7 @@ kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *s
 		}
 	}
 
-	close(fd);
+	if (fd >= 0) close(fd);
 	unlink(imagePath);
 	free(ranges);
 	return kr;
