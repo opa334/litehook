@@ -123,6 +123,55 @@ uint32_t _lth_arm64_gen_br(uint8_t x)
 	return base | rn;
 }
 
+uint32_t _lth_arm64_gen_adrp(uint8_t rd, uintptr_t pc, uintptr_t target)
+{
+	uint32_t base = 0b10010000000000000000000000000000;
+
+	int64_t pages = (int64_t)(target >> 12) - (int64_t)(pc >> 12);
+	if (pages < -(1LL << 20) || pages >= (1LL << 20)) {
+		return 0;
+	}
+	uint32_t imm = (uint32_t)pages & 0x1FFFFF;
+	uint32_t immlo = (imm & 0x3) << 29;
+	uint32_t immhi = (imm >> 2) << 5;
+	uint32_t destination = rd & 0x1F;
+	return base | immlo | immhi | destination;
+}
+
+uint32_t _lth_arm64_gen_add(uint8_t rd, uint8_t rn, uint16_t immediate)
+{
+	uint32_t base = 0b10010001000000000000000000000000;
+
+	if (immediate > 0xFFF) {
+		return 0;
+	}
+	uint32_t imm12 = (uint32_t)immediate << 10;
+	uint32_t source = ((uint32_t)rn & 0x1F) << 5;
+	uint32_t destination = rd & 0x1F;
+	return base | imm12 | source | destination;
+}
+
+uint32_t _lth_arm64_gen_ldr(uint8_t rt, uint8_t rn, uint16_t offset)
+{
+	uint32_t base = 0b11111001010000000000000000000000;
+
+	if ((offset & 7) || offset > 0x7FF8) {
+		return 0;
+	}
+	uint32_t imm12 = (uint32_t)(offset >> 3) << 10;
+	uint32_t addressRegister = ((uint32_t)rn & 0x1F) << 5;
+	uint32_t destination = rt & 0x1F;
+	return base | imm12 | addressRegister | destination;
+}
+
+uint32_t _lth_arm64_gen_braa(uint8_t rn, uint8_t rm)
+{
+	uint32_t base = 0b11010111000111110000100000000000;
+	uint32_t target = ((uint32_t)rn & 0x1F) << 5;
+	uint32_t modifier = rm & 0x1F;
+	return base | target | modifier;
+}
+
 __attribute__((noinline, naked)) volatile kern_return_t litehook_vm_protect(mach_port_name_t target, mach_vm_address_t address, mach_vm_size_t size, boolean_t set_maximum, vm_prot_t new_protection)
 {
 #ifdef __arm64__
@@ -471,6 +520,169 @@ kern_return_t litehook_hook_function(void **source, void **target, int count)
 		hookSizes[i] = sizeof(hookBytes[i]);
 	}
 
+	return litehook_hook_memory(sourceUnsigned, hookSources, hookSizes, count);
+}
+
+void *_litehook_find_dsc_gap(size_t minimumSize)
+{
+	if (minimumSize == 0 || minimumSize > SIZE_MAX - (vm_page_size - 1)) {
+		return NULL;
+	}
+	minimumSize = round_page(minimumSize);
+
+	task_dyld_info_data_t dyldInfo;
+	mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
+	if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyldInfo, &count) != KERN_SUCCESS) {
+		return NULL;
+	}
+
+	const struct dyld_all_image_infos *infos = (const struct dyld_all_image_infos *)dyldInfo.all_image_info_addr;
+	if (!infos || infos->version < 15 || !infos->sharedCacheBaseAddress) {
+		return NULL;
+	}
+
+	// Find the submap containing the cache header
+	vm_address_t address = infos->sharedCacheBaseAddress;
+	vm_size_t size = 0;
+	natural_t depth = 0;
+	vm_region_submap_info_data_64_t info;
+	count = VM_REGION_SUBMAP_INFO_COUNT_64;
+	
+	kern_return_t kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+	if (kr != KERN_SUCCESS || !info.is_submap || size == 0 || size > UINTPTR_MAX - address ||
+		address > infos->sharedCacheBaseAddress || infos->sharedCacheBaseAddress - address >= size) {
+		return NULL;
+	}
+
+	vm_address_t submapEnd = address + size;
+	vm_address_t cursor = address;
+	depth++;
+
+	while (cursor < submapEnd) {
+		if (minimumSize > submapEnd - cursor) return NULL;
+		address = cursor;
+		count = VM_REGION_SUBMAP_INFO_COUNT_64;
+		kr = vm_region_recurse_64(mach_task_self(), &address, &size, &depth, (vm_region_recurse_info_t)&info, &count);
+
+		if (kr == KERN_INVALID_ADDRESS) {
+			return (void *)cursor;
+		}
+		if (kr != KERN_SUCCESS) {
+			return NULL;
+		}
+		if (address > cursor) {
+			vm_address_t gapEnd = address < submapEnd ? address : submapEnd;
+			if (minimumSize <= gapEnd - cursor) return (void *)cursor;
+			if (address >= submapEnd) return NULL;
+			cursor = address;
+		}
+		if (size == 0 || size > UINTPTR_MAX - address || address + size <= cursor) {
+			return NULL;
+		}
+		if (info.is_submap) {
+			depth++;
+		} else {
+			cursor = address + size;
+		}
+	}
+	return NULL;
+}
+
+static int litehook_compare_dsc_hooks(const void *a, const void *b)
+{
+	uintptr_t first = (uintptr_t)((const struct litehook_hook_pair *)a)->source;
+	uintptr_t second = (uintptr_t)((const struct litehook_hook_pair *)b)->source;
+	return (first > second) - (first < second);
+}
+
+kern_return_t litehook_hook_dsc_function(void **source, void **target, int count)
+{
+	if (count < 0) return KERN_INVALID_ARGUMENT;
+	if (count == 0) return KERN_SUCCESS;
+	if (!source || !target) return KERN_INVALID_ARGUMENT;
+
+	// Get the dyld_shared_cache submap range
+	task_dyld_info_data_t dyldInfo;
+	mach_msg_type_number_t dyldInfoCount = TASK_DYLD_INFO_COUNT;
+	kern_return_t kr = task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyldInfo, &dyldInfoCount);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	
+	const struct dyld_all_image_infos *infos = (const struct dyld_all_image_infos *)dyldInfo.all_image_info_addr;
+	if (!infos || infos->version < 15 || !infos->sharedCacheBaseAddress) {
+		return KERN_FAILURE;
+	}
+	
+	uintptr_t dscStart = infos->sharedCacheBaseAddress;
+	const struct dyld_cache_header *dscHeader = (const struct dyld_cache_header *)dscStart;
+	if (dscHeader->sharedRegionSize == 0 || dscHeader->sharedRegionSize > UINTPTR_MAX - dscStart) {
+		return KERN_FAILURE;
+	}
+	uintptr_t dscEnd = dscStart + dscHeader->sharedRegionSize;
+
+	// Copy and sort the hooks
+	struct litehook_hook_pair hooks[count];
+	for (int i = 0; i < count; i++) {
+		hooks[i] = (struct litehook_hook_pair){
+			.source = ptrauth_strip(source[i], ptrauth_key_function_pointer),
+			.target = target[i],
+		};
+	}
+	qsort(hooks, (size_t)count, sizeof(*hooks), litehook_compare_dsc_hooks);
+	if ((uintptr_t)hooks[0].source < dscStart || (uintptr_t)hooks[count - 1].source >= dscEnd) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	if ((size_t)count > (SIZE_MAX - (vm_page_size - 1)) / sizeof(uint64_t)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	// Stash pointers
+	vm_size_t targetMapSize = round_page((size_t)count * sizeof(uint64_t));
+	vm_address_t targetMap = (vm_address_t)_litehook_find_dsc_gap(targetMapSize);
+	
+	if (!targetMap) {
+		return KERN_FAILURE;
+	}
+	kr = vm_map(mach_task_self(), &targetMap, targetMapSize, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+		MEMORY_OBJECT_NULL, 0, false, VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_COPY);
+	if (kr != KERN_SUCCESS) {
+		return kr;
+	}
+	uint64_t *targetPointers = (uint64_t *)targetMap;
+	for (int i = 0; i < count; i++) {
+		uintptr_t slot = (uintptr_t)&targetPointers[i];
+		if (!_lth_arm64_gen_adrp(16, (uintptr_t)hooks[i].source, slot)) {
+			vm_deallocate(mach_task_self(), targetMap, targetMapSize);
+			return KERN_FAILURE;
+		}
+		void *targetUnsigned = ptrauth_strip(hooks[i].target, ptrauth_key_function_pointer);
+		targetPointers[i] = (uintptr_t)ptrauth_sign_unauthenticated(targetUnsigned, ptrauth_key_function_pointer, slot);
+	}
+	if (mprotect((void *)targetMap, targetMapSize, PROT_READ) != 0) {
+		vm_deallocate(mach_task_self(), targetMap, targetMapSize);
+		return KERN_FAILURE;
+	}
+
+	void *sourceUnsigned[count];
+	uint32_t hookBytes[count][4];
+	void *hookSources[count];
+	size_t hookSizes[count];
+	for (int i = 0; i < count; i++) {
+		sourceUnsigned[i] = hooks[i].source;
+		uintptr_t slot = targetMap + (size_t)i * sizeof(uint64_t);
+		hookBytes[i][0] = _lth_arm64_gen_adrp(16, (uintptr_t)hooks[i].source, slot);
+		hookBytes[i][1] = _lth_arm64_gen_add(16, 16, slot & 0xFFF);
+		hookBytes[i][2] = _lth_arm64_gen_ldr(17, 16, 0);
+#ifdef __arm64e__
+		hookBytes[i][3] = _lth_arm64_gen_braa(17, 16);
+#else
+		hookBytes[i][3] = _lth_arm64_gen_br(17);
+#endif
+		hookSources[i] = hookBytes[i];
+		hookSizes[i] = sizeof(hookBytes[i]);
+	}
 	return litehook_hook_memory(sourceUnsigned, hookSources, hookSizes, count);
 }
 
