@@ -27,6 +27,8 @@ struct litehook_hook_pair {
 	void *source;
 	void *target;
 };
+
+kern_return_t litehook_map_image(const char *path);
 kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *sourceSize, int count);
 
 const char *litehook_locate_dsc(void);
@@ -34,6 +36,8 @@ const char *litehook_locate_dsc(void);
 void *litehook_find_symbol(const mach_header_u *header, const char *symbolName);
 void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName);
 kern_return_t litehook_hook_function(void **source, void **target, int count);
+
+kern_return_t litehook_prepare_dsc_hook(void **source, int count);
 kern_return_t litehook_hook_dsc_function(void **source, void **target, int count);
 
 #define LITEHOOK_REBIND_GLOBAL NULL
