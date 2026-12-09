@@ -215,13 +215,6 @@ struct litehook_image_range {
 	size_t fileOffset;
 };
 
-struct litehook_dsc_info {
-	int version;
-	uint8_t dsc_uuid[16];
-	void *offset_table;
-	int count;
-	void *sources[];
-};
 
 struct _litehook_macho {
 	uint8_t *image;
@@ -494,7 +487,7 @@ static kern_return_t _litehook_sign_macho(const struct _litehook_macho *prepared
 	return KERN_SUCCESS;
 }
 
-static kern_return_t _litehook_prepare_image(void **target, void **source, size_t *sourceSize, int count, const char *relativePath, char imagePath[PATH_MAX], const struct litehook_dsc_info *handoff)
+kern_return_t litehook_prepare_image(void **target, void **source, size_t *sourceSize, int count, const char *relativePath, char imagePath[PATH_MAX], const struct litehook_dsc_info *handoff)
 {
 	imagePath[0] = '\0';
 	if (count < 0 || (count > 0 && (!target || !source || !sourceSize))) return KERN_INVALID_ARGUMENT;
@@ -737,7 +730,7 @@ out:
 kern_return_t litehook_hook_memory_image(void **target, void **source, size_t *sourceSize, int count)
 {
 	char imagePath[PATH_MAX];
-	kern_return_t kr = _litehook_prepare_image(target, source, sourceSize, count, NULL, imagePath, NULL);
+	kern_return_t kr = litehook_prepare_image(target, source, sourceSize, count, NULL, imagePath, NULL);
 	if (kr != KERN_SUCCESS || !imagePath[0]) {
 		return kr;
 	}
@@ -762,9 +755,21 @@ kern_return_t litehook_hook_memory_default(void **target, void **source, size_t 
 	return KERN_SUCCESS;
 }
 
-kern_return_t (*litehook_hook_memory)(void **target, void **source, size_t *sourceSize, int count) = litehook_hook_memory_image;
+kern_return_t (*litehook_hook_memories)(void **target, void **source, size_t *sourceSize, int count) = litehook_hook_memory_image;
 
-kern_return_t litehook_hook_function(void **source, void **target, int count)
+static kern_return_t litehook_hook_memory_single(void *target, void *source, size_t sourceSize)
+{
+	return litehook_hook_memories(&target, &source, &sourceSize, 1);
+}
+
+kern_return_t (*litehook_hook_memory)(void *target, void *source, size_t sourceSize) = litehook_hook_memory_single;
+
+kern_return_t litehook_hook_function(void *source, void *target)
+{
+	return litehook_hook_functions(&source, &target, 1);
+}
+
+kern_return_t litehook_hook_functions(void **source, void **target, int count)
 {
 	if (count < 0) return KERN_INVALID_ARGUMENT;
 	if (count == 0) return KERN_SUCCESS;
@@ -786,7 +791,7 @@ kern_return_t litehook_hook_function(void **source, void **target, int count)
 		hookSizes[i] = sizeof(hookBytes[i]);
 	}
 
-	return litehook_hook_memory(sourceUnsigned, hookSources, hookSizes, count);
+	return litehook_hook_memories(sourceUnsigned, hookSources, hookSizes, count);
 }
 
 void *_litehook_find_dsc_gap(size_t minimumSize)
@@ -961,7 +966,7 @@ kern_return_t litehook_prepare_dsc_hook(void **source, int count)
 		hookSizes[i] = sizeof(hookBytes[i]);
 	}
 	char imagePath[PATH_MAX];
-	kr = _litehook_prepare_image(sourceUnsigned, hookSources, hookSizes, count, "tmp/litehook.SYSTEM", imagePath, handoff);
+	kr = litehook_prepare_image(sourceUnsigned, hookSources, hookSizes, count, "tmp/litehook.SYSTEM", imagePath, handoff);
 	free(handoff);
 	if (kr != KERN_SUCCESS) {
 		vm_deallocate(mach_task_self(), targetMap, targetMapSize);
@@ -971,7 +976,7 @@ kern_return_t litehook_prepare_dsc_hook(void **source, int count)
 	return KERN_SUCCESS;
 }
 
-kern_return_t litehook_hook_dsc_function(void **source, void **target, int count)
+kern_return_t litehook_hook_dsc_functions(void **source, void **target, int count)
 {
 	if (count < 0 || (count > 0 && (!source || !target))) return KERN_INVALID_ARGUMENT;
 	if (count == 0) return KERN_SUCCESS;
