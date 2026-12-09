@@ -1,3 +1,6 @@
+#ifndef LITEHOOK_H
+#define LITEHOOK_H
+
 #include <stdio.h>
 #include <stdbool.h>
 #include <mach/mach.h>
@@ -42,3 +45,5 @@ kern_return_t litehook_hook_dsc_function(void **source, void **target, int count
 
 #define LITEHOOK_REBIND_GLOBAL NULL
 void litehook_rebind_symbol(const mach_header_u *targetHeader, void *replacee, void *replacement, bool (*exceptionFilter)(const mach_header_u *header));
+
+#endif /* LITEHOOK_H */
